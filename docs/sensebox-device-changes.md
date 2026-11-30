@@ -1349,3 +1349,60 @@ Regression checks:
 - No physical board transfer was performed. These fixes address reproduced code
   weaknesses; resolving the reported physical-device case still needs a test
   switching between sensor and display with the local helper disabled.
+
+## 2026-11-30 — Reopen directory handles when removing obsolete libraries
+
+A browser test against `http://localhost:3000/sensoren` failed twice within
+52/64 ms, before MCU verification. Expanded diagnostics identified
+`InvalidStateError` during `remove-file` for
+`lib/adafruit_bus_device/__init__.py`: Chromium reported that the interface's
+cached state had changed on disk. This is distinct from the earlier board-side
+`sync` failure.
+
+- The cleanup inventory now retains paths rather than directory handles. Each
+  deletion opens its parent path freshly from the selected CIRCUITPY root,
+  without creating directories or recursively deleting contents.
+- On `InvalidStateError`, retry at most three times with fresh lookups and
+  100/200 ms pauses. If a fresh lookup reports `NotFoundError`, the desired
+  deletion has already happened; continue to the mandatory MCU absence and
+  complete-inventory checks. No other error is silently ignored or retried.
+- Persistent state errors, permission failures and nonempty-directory errors
+  retain the file/operation/cause diagnostics and prevent restart. Required,
+  project-owned and unknown files retain their existing cleanup protection.
+- Device regression tests reproduce stale deletion errors before and after the
+  deletion commits, require fresh parent lookups on retries, bound persistent
+  failures, and retain the MCU gate after recovery. Existing empty-directory
+  cleanup tests cover deepest-first ordering and removal of the empty lib root.
+
+These changes were checked with simulated browser filesystem/serial responses.
+No physical transfer was performed from this Codex session; the earlier Chrome
+connection remained unavailable. A live retry is needed to verify the reported
+browser/drive combination.
+
+Follow-up after the user reported another `write` failure after 347 ms:
+
+- Read-only inspection found `/run/media/joscha/CIRCUITPY` mounted `ro` from
+  `/dev/sda1`. This was also confirmed in a running Chrome process's
+  `/proc/<pid>/mountinfo`, rather than relying solely on the isolated runtime's
+  mount view. `lsblk` and `/sys/class/block/sda/ro` reported block write protection.
+- The host kernel log identifies the device as senseBox MCU-S2 and reports
+  `[sda] Write Protect is on` at USB enumeration on 2026-11-30 at 09:00:55 local
+  time. The readable `boot_out.txt` identifies CircuitPython 10.3.0. No root
+  `boot.py` was present. These observations establish current write protection,
+  not its firmware cause and not filesystem corruption.
+- Fresh handles and bounded retries cannot make a write-protected volume
+  writable. The prior interpretation of the browser's generic cached-state
+  exception as exclusively a transient stale handle was too narrow. The new
+  failure's expanded browser cause was still pending at inspection time.
+- No files were written to the board, serial commands sent, storage ownership
+  changed, filesystem repaired, or read-write remount attempted during this
+  inspection. A physical reconnect and fresh read-only status check are the next
+  diagnostic steps before repeating transfers.
+
+After the user physically reconnected the board, a fresh host check confirmed
+`rw` on `/dev/sda1` and block read-only flag `0`. The kernel reported
+`Write Protect is off` at the new enumeration (2026-11-30, 13:12:21 local time).
+It also warned about the previous unclean unmount; this warning alone does not
+establish corruption. No repair or board write was performed. Browser automation
+in this Codex session still reported `The browser access host is unavailable`,
+so a successful physical transfer remains unverified here.

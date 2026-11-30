@@ -369,14 +369,9 @@ export class WebFileSystemConnection
       );
       options.transferProgress?.({ phase: "board" });
       await this.enterRepl();
-      for (const [parent, name, path] of obsolete) {
-        try {
-          await parent.removeEntry(name);
-        } catch (cause) {
-          throw fileError(cause, path, "remove-file");
-        }
-      }
-      const removed = obsolete.map(([, , path]) => path);
+      for (const path of obsolete)
+        await this.removeObsoletePath(this.directoryHandle, path);
+      const removed = obsolete;
       let completed = 0;
       options.transferProgress?.({
         phase: "files",
@@ -446,10 +441,10 @@ export class WebFileSystemConnection
     required: Set<string>,
     managedModules: Set<string>
   ): Promise<{
-    obsolete: [FileSystemDirectoryHandle, string, string][];
+    obsolete: string[];
     libraryPaths: string[];
   }> {
-    const obsolete: [FileSystemDirectoryHandle, string, string][] = [];
+    const obsolete: string[] = [];
     const libraryPaths = new Set(
       [...required].filter((path) => path.startsWith("lib/"))
     );
@@ -467,9 +462,9 @@ export class WebFileSystemConnection
             managedModules.has(name.replace(/\.(mpy|py)$/, "")));
         if (handle.kind === "directory") {
           if (await visit(handle, path + "/", isManaged)) keep = true;
-          else obsolete.push([parent, name, path]);
+          else obsolete.push(path);
         } else if (isManaged && !required.has(path)) {
-          obsolete.push([parent, name, path]);
+          obsolete.push(path);
         } else {
           libraryPaths.add(path);
           keep = true;
@@ -484,15 +479,14 @@ export class WebFileSystemConnection
       if (!(cause instanceof DOMException) || cause.name !== "NotFoundError")
         throw cause;
     }
-    if (lib && !(await visit(lib, "lib/")))
-      obsolete.push([directory, "lib", "lib"]);
+    if (lib && !(await visit(lib, "lib/"))) obsolete.push("lib");
     for await (const [name, handle] of directory.entries()) {
       if (
         handle.kind === "file" &&
         ["font5x8.bin", "font5x8.bin.license"].includes(name) &&
         !required.has(name)
       )
-        obsolete.push([directory, name, name]);
+        obsolete.push(name);
     }
     // Include directories in the MCU inventory so stale empty folders also
     // block a restart, including after a transfer is retried.
@@ -719,6 +713,38 @@ export class WebFileSystemConnection
     } finally {
       clearTimeout(timer!);
       this.serialResponses.delete(listener!);
+    }
+  }
+
+  private async removeObsoletePath(
+    directory: FileSystemDirectoryHandle,
+    path: string
+  ): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        // Earlier deletions can invalidate Chromium's cached directory state.
+        // Reopen from the selected root, never reuse inventory/previous handles.
+        const parts = path.split("/");
+        let parent = directory;
+        for (const part of parts.slice(0, -1))
+          parent = await parent.getDirectoryHandle(part);
+        await parent.removeEntry(parts[parts.length - 1]);
+        return;
+      } catch (cause) {
+        // A deletion may already have committed before the browser reported a
+        // stale handle. The MCU inventory gate still confirms its absence.
+        if (cause instanceof DOMException && cause.name === "NotFoundError")
+          return;
+        if (
+          attempt === 2 ||
+          !(cause instanceof DOMException) ||
+          cause.name !== "InvalidStateError"
+        )
+          throw fileError(cause, path, "remove-file");
+        await new Promise((resolve) =>
+          setTimeout(resolve, 100 * (attempt + 1))
+        );
+      }
     }
   }
 

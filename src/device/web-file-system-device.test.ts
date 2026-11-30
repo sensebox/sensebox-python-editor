@@ -22,6 +22,8 @@ function setup({
   failWrite = false,
   failWriteCount = 0,
   failCloseAfterCommitCount = 0,
+  failRemoveCount = 0,
+  failRemoveAfterCommitCount = 0,
   failAt = "",
   failureName = "NoModificationAllowedError",
   replySync = true,
@@ -51,6 +53,10 @@ function setup({
   const sources: string[] = [];
   let remainingWriteFailures = failWriteCount;
   let remainingCloseFailures = failCloseAfterCommitCount;
+  let remainingRemoveFailures = failRemoveCount;
+  let remainingCommittedRemoveFailures = failRemoveAfterCommitCount;
+  const removalAttempts: string[] = [];
+  const directoryOpens: string[] = [];
   const deliver = (text: string) => {
     const parts = fragmentResponses ? Array.from(text) : [text];
     for (const part of parts) incoming.enqueue(new TextEncoder().encode(part));
@@ -196,9 +202,17 @@ function setup({
         }
       },
       removeEntry: async (name: string) => {
+        const path = prefix + name;
+        removalAttempts.push(path);
         if (failAt === "remove-file")
           throw new DOMException("Denied", "NotAllowedError");
-        const path = prefix + name;
+        if (remainingRemoveFailures-- > 0)
+          throw new DOMException(
+            "Cached directory state changed",
+            "InvalidStateError"
+          );
+        if (!stored.has(path) && !directoryNames.has(path))
+          throw new DOMException("Missing", "NotFoundError");
         if (
           [...stored.keys(), ...directoryNames].some((child) =>
             child.startsWith(path + "/")
@@ -208,12 +222,18 @@ function setup({
         stored.delete(path);
         directoryNames.delete(path);
         operations.push(`remove:${prefix + name}`);
+        if (remainingCommittedRemoveFailures-- > 0)
+          throw new DOMException(
+            "Deletion committed but handle stale",
+            "InvalidStateError"
+          );
       },
       getDirectoryHandle: async (
         name: string,
         options?: { create?: boolean }
       ) => {
         const path = prefix + name;
+        directoryOpens.push(path);
         if (
           !options?.create &&
           !directoryNames.has(path) &&
@@ -250,6 +270,8 @@ function setup({
     sources,
     stored,
     directoryNames,
+    removalAttempts,
+    directoryOpens,
     requestPort,
     incoming: () => incoming,
   };
@@ -1121,6 +1143,81 @@ it("does not delete libraries when preparation fails", async () => {
   });
   expect(stored.has("lib/adafruit_ssd1306.mpy")).toBe(true);
   expect(operations.some((op) => op.startsWith("remove:"))).toBe(false);
+});
+
+it.each(["before", "after"])(
+  "recovers a stale deletion handle %s commit using fresh parent lookups in the same transfer",
+  async (failure) => {
+    const path = "lib/adafruit_bus_device/__init__.py";
+    const replacement = "lib/adafruit_bus_device/__init__.mpy";
+    const data = new Uint8Array([42]);
+    const { device, stored, operations, removalAttempts, directoryOpens } =
+      setup({
+        failRemoveCount: failure === "before" ? 1 : 0,
+        failRemoveAfterCommitCount: failure === "after" ? 1 : 0,
+        libraryFiles: async () => ({ [replacement]: data }),
+      });
+    stored.set(path, data);
+    await device.connect();
+    await device.selectDirectory();
+    vi.useFakeTimers();
+    const transfer = device.flash({} as never, {});
+    await vi.advanceTimersByTimeAsync(5000);
+    await transfer;
+    expect(removalAttempts.filter((entry) => entry === path)).toHaveLength(2);
+    // Both deletion attempts and the replacement write reopen this parent.
+    expect(
+      directoryOpens.filter((entry) => entry === "lib/adafruit_bus_device")
+    ).toHaveLength(3);
+    expect(stored.has(path)).toBe(false);
+    expect(stored.get(replacement)).toEqual(data);
+    expect(operations.filter((entry) => entry === "soft-reboot")).toHaveLength(
+      1
+    );
+    expect(operations.indexOf("verify-files")).toBeLessThan(
+      operations.indexOf("soft-reboot")
+    );
+  }
+);
+
+it("bounds stale deletion retries and retains the original file error without restarting", async () => {
+  const path = "lib/adafruit_bus_device/__init__.py";
+  const { device, stored, operations, removalAttempts } = setup({
+    failRemoveCount: 100,
+  });
+  stored.set(path, new Uint8Array([42]));
+  await device.connect();
+  await device.selectDirectory();
+  vi.useFakeTimers();
+  const transfer = expect(device.flash({} as never, {})).rejects.toMatchObject({
+    code: "write",
+    cause: { name: "InvalidStateError" },
+    file: { fileName: path, operation: "remove-file" },
+  });
+  await vi.advanceTimersByTimeAsync(1000);
+  await transfer;
+  expect(removalAttempts).toEqual([path, path, path]);
+  expect(stored.has(path)).toBe(true);
+  expect(operations).not.toContain("verify-files");
+  expect(operations).not.toContain("soft-reboot");
+});
+
+it("still requires MCU confirmation after recovering a committed deletion with a stale handle", async () => {
+  const { device, stored, operations } = setup({
+    failRemoveAfterCommitCount: 1,
+    syncMismatches: 1000,
+  });
+  stored.set("lib/adafruit_bus_device/__init__.py", new Uint8Array([42]));
+  await device.connect();
+  await device.selectDirectory();
+  vi.useFakeTimers();
+  const transfer = expect(device.flash({} as never, {})).rejects.toMatchObject({
+    code: "sync",
+  });
+  await vi.advanceTimersByTimeAsync(65000);
+  await transfer;
+  expect(operations).toContain("verify-files");
+  expect(operations).not.toContain("soft-reboot");
 });
 
 it("does not restart or report success when removing an obsolete library fails", async () => {

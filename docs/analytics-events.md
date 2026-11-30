@@ -298,6 +298,11 @@ and `error_name`, without program source. `operation` is `open-file`,
 to `permission`, and `QuotaExceededError` to `storage-full`. These same categories
 are retained in `device_failure.code`; cleanup failures do not replace the original
 exception. The browser alone cannot prove why the OS has made a volume read-only.
+Library cleanup reopens parent directories from the selected root for each
+deletion. `InvalidStateError` is retried up to three attempts with fresh lookups;
+a fresh `NotFoundError` means the target is already absent. A persistent failure
+still reports the original `remove-file` context and aborts before restart.
+This recovery adds no event or failure code and never replaces MCU verification.
 
 A `sync` failure means the host save completed but the board did not acknowledge
 matching file lengths and checksums before timeout. It never emits a successful
