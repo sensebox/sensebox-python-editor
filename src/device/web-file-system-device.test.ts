@@ -26,15 +26,8 @@ function setup({
   failRemoveAfterCommitCount = 0,
   failAt = "",
   failureName = "NoModificationAllowedError",
-  replySync = true,
-  syncMismatches = 0,
-  syncDelay = 0,
-  echoSyncOnly = false,
   fragmentResponses = false,
-  friendlyDelay = 0,
-  rawError = "",
   startInRaw = false,
-  syncResults = [] as number[],
   libraryFiles = undefined as ConstructorParameters<
     typeof WebFileSystemConnection
   >[0]["libraryFiles"],
@@ -48,9 +41,7 @@ function setup({
   const directoryNames = new Set<string>();
   let incoming: ReadableStreamDefaultController<Uint8Array>;
   let raw = startInRaw;
-  let rawSource = "";
   let interruptsToDrop = dropInterrupts.shift() ?? 0;
-  const sources: string[] = [];
   let remainingWriteFailures = failWriteCount;
   let remainingCloseFailures = failCloseAfterCommitCount;
   let remainingRemoveFailures = failRemoveCount;
@@ -79,33 +70,13 @@ function setup({
           if (interruptsToDrop-- > 0) return;
           raw = false;
           if (reply) deliver(">>> ");
-        } else if (text === "\x01") {
-          raw = true;
-          if (reply) deliver("\r\nraw REPL; CTRL-B to exit\r\n>");
-        } else if (text === "\x03\x02") {
-          raw = false;
-          if (friendlyDelay) setTimeout(() => deliver(">>> "), friendlyDelay);
-          else deliver(">>> ");
-        } else if (raw && text === "\x04") {
+        } else if (text === "\x01" || (raw && text === "\x04")) {
           operations.push("verify-files");
-          sources.push(rawSource);
-          if (echoSyncOnly) deliver(rawSource);
-          else if (replySync) {
-            const response = rawError
-              ? `OK\x04${rawError}\x04>`
-              : `OK${
-                  syncResults.shift() ?? (syncMismatches-- > 0 ? 0 : 1)
-                }\r\n\x04\x04>`;
-            if (syncDelay) setTimeout(() => deliver(response), syncDelay);
-            else deliver(response);
-          }
-          rawSource = "";
+          throw new Error("Unexpected Raw REPL verification");
         } else if (!raw && text === "\x04") {
           operations.push("soft-reboot");
           interruptsToDrop = dropInterrupts.shift() ?? 0;
           deliver(rebootOutput);
-        } else if (raw) {
-          rawSource += text;
         }
       },
     }),
@@ -267,7 +238,6 @@ function setup({
     picker,
     getFileHandle,
     operations,
-    sources,
     stored,
     directoryNames,
     removalAttempts,
@@ -311,7 +281,6 @@ it("reports ordered transfer phases and file-local progress before confirming su
     "files",
     "files",
     "flush",
-    "verify",
     "start",
   ]);
   expect(
@@ -323,26 +292,8 @@ it("reports ordered transfer phases and file-local progress before confirming su
     [1, 2],
     [2, 2],
   ]);
-  expect(operations).toContain("verify-files");
+  expect(operations).not.toContain("verify-files");
   expect(operations).toContain("soft-reboot");
-});
-
-it("never reports program start when file verification fails", async () => {
-  const transferProgress = vi.fn();
-  const { device, operations } = setup({ syncMismatches: 1000 });
-  await device.connect();
-  await device.selectDirectory();
-  vi.useFakeTimers();
-  const transfer = expect(
-    device.flash(vi.fn(), { transferProgress })
-  ).rejects.toMatchObject({ code: "sync" });
-  await vi.advanceTimersByTimeAsync(65000);
-  await transfer;
-  expect(
-    transferProgress.mock.calls[transferProgress.mock.calls.length - 1]?.[0]
-      .phase
-  ).toBe("verify");
-  expect(operations).not.toContain("soft-reboot");
 });
 
 it("forwards terminal input and device output over the same connection", async () => {
@@ -384,12 +335,9 @@ it("writes dependencies and code.py after stopping, closes them before restartin
     "close:sensor.py",
     'code.py:print("Hallo")',
     "close:code.py",
-    "verify-files",
     "soft-reboot",
   ]);
-  const exit = operations.indexOf("\x03\x02");
-  expect(exit).toBeGreaterThan(operations.indexOf("verify-files"));
-  expect(exit).toBeLessThan(operations.indexOf("soft-reboot"));
+  expect(operations).not.toContain("\x01");
   expect(hex).not.toHaveBeenCalled();
   expect(flashed).toHaveBeenCalledTimes(1);
   await device.flash(hex, {});
@@ -645,104 +593,13 @@ it.each([
   }
 );
 
-it("waits for delayed USB writes to become visible on the board before restarting", async () => {
-  const { device, operations } = setup({ syncMismatches: 2 });
-  await device.connect();
-  await device.selectDirectory();
-  vi.useFakeTimers();
-  const transfer = device.flash(vi.fn(), {});
-  await vi.advanceTimersByTimeAsync(100);
-  expect(operations).not.toContain("soft-reboot");
-  await vi.advanceTimersByTimeAsync(3500);
-  await transfer;
-  expect(
-    operations.filter((entry) => entry === "verify-files").length
-  ).toBeGreaterThan(3);
-  expect(operations[operations.length - 1]).toBe("soft-reboot");
-});
-
-it("allows slow checksum scans and stale contents to recover in the same transfer without a host helper", async () => {
-  const { device, operations } = setup({
-    syncDelay: 6000,
-    syncMismatches: 1,
-  });
-  await device.connect();
-  await device.selectDirectory();
-  vi.useFakeTimers();
-  const transfer = device.flash(vi.fn(), {});
-  await vi.advanceTimersByTimeAsync(6500);
-  expect(operations).not.toContain("soft-reboot");
-  await vi.advanceTimersByTimeAsync(20000);
-  await transfer;
-  expect(operations.filter((entry) => entry === "verify-files")).toHaveLength(
-    3
-  );
-  expect(operations.filter((entry) => entry === "soft-reboot")).toHaveLength(1);
-  expect(operations.filter((entry) => entry === "close:code.py")).toHaveLength(
-    1
-  );
-});
-
-it.each([false, true])(
-  "does not mistake an echoed verification command for board acknowledgement (echo only: %s)",
-  async (echoSyncOnly) => {
-    const { device, operations } = setup({ replySync: false, echoSyncOnly });
-    const flashed = vi.fn();
-    device.addEventListener("flash", flashed);
-    await device.connect();
-    await device.selectDirectory();
-    vi.useFakeTimers();
-    const result = expect(device.flash(vi.fn(), {})).rejects.toMatchObject({
-      code: "sync",
-    });
-    await vi.advanceTimersByTimeAsync(65000);
-    await result;
-    expect(operations).not.toContain("soft-reboot");
-    expect(flashed).not.toHaveBeenCalled();
-  }
-);
-
-it("does not restart when matching host files still appear stale on the board", async () => {
-  const { device, operations, stored, files } = setup({ syncMismatches: 1000 });
-  for (const [name, bytes] of Object.entries(await files()))
-    stored.set(name, bytes.slice());
-  await device.connect();
-  await device.selectDirectory();
-  vi.useFakeTimers();
-  const result = expect(device.flash(vi.fn(), {})).rejects.toMatchObject({
-    code: "sync",
-  });
-  await vi.advanceTimersByTimeAsync(60000);
-  await result;
-  expect(operations).not.toContain("soft-reboot");
-});
-
-it("keeps internal verification responses out of the visible terminal", async () => {
-  const { device } = setup();
+it("handles byte-fragmented serial output and shows program output after the soft reboot", async () => {
+  const { device, operations } = setup({ fragmentResponses: true });
   const terminal = vi.fn();
   device.addEventListener("serialdata", terminal);
   await device.connect();
   await device.selectDirectory();
   await device.flash(vi.fn(), {});
-  expect(
-    terminal.mock.calls.some(
-      ([event]) =>
-        event.data.includes("raw REPL") ||
-        event.data.includes("print(int(_ok))")
-    )
-  ).toBe(false);
-});
-
-it("handles byte-fragmented raw REPL frames and shows program output after the soft reboot", async () => {
-  const { device, sources, operations } = setup({ fragmentResponses: true });
-  const terminal = vi.fn();
-  device.addEventListener("serialdata", terminal);
-  await device.connect();
-  await device.selectDirectory();
-  await device.flash(vi.fn(), {});
-  expect(sources[0]).toContain('["/sensor.py"');
-  expect(sources[0]).toContain('["/code.py"');
-  expect(sources[0]).not.toContain("exec(");
   expect(operations).toContain("soft-reboot");
   await vi.waitFor(() =>
     expect(terminal.mock.calls.map(([event]) => event.data).join("")).toContain(
@@ -751,66 +608,12 @@ it("handles byte-fragmented raw REPL frames and shows program output after the s
   );
 });
 
-it("waits for the normal REPL prompt before sending the reboot Ctrl-D", async () => {
-  const { device, operations } = setup({ friendlyDelay: 500 });
-  await device.connect();
-  await device.selectDirectory();
-  vi.useFakeTimers();
-  const transfer = device.flash(vi.fn(), {});
-  await vi.advanceTimersByTimeAsync(1500);
-  expect(operations).toContain("\x03\x02");
-  expect(operations).not.toContain("soft-reboot");
-  await vi.advanceTimersByTimeAsync(2000);
-  await transfer;
-  expect(operations).toContain("soft-reboot");
-});
-
-it("preserves raw execution errors and restores normal REPL without restarting", async () => {
-  const { device, operations } = setup({
-    rawError: "SyntaxError: invalid syntax",
-  });
-  await device.connect();
-  await device.selectDirectory();
-  await expect(device.flash(vi.fn(), {})).rejects.toMatchObject({
-    code: "sync",
-    cause: { message: "SyntaxError: invalid syntax" },
-  });
-  expect(operations).toContain("\x03\x02");
-  expect(operations).not.toContain("soft-reboot");
-});
-
 it("can transfer after a previous session left the board in Raw REPL", async () => {
   const { device, operations } = setup({ startInRaw: true });
   await device.connect();
   await device.selectDirectory();
   await device.flash(vi.fn(), {});
   expect(operations[0]).toBe("\x03\x03\x02");
-  expect(operations).toContain("soft-reboot");
-});
-
-it("requires stable matching files again after a transient successful read", async () => {
-  const { device, operations } = setup({ syncResults: [1, 0, 1] });
-  await device.connect();
-  await device.selectDirectory();
-  vi.useFakeTimers();
-  const transfer = device.flash(vi.fn(), {});
-  await vi.advanceTimersByTimeAsync(1100);
-  expect(operations).not.toContain("soft-reboot");
-  await vi.advanceTimersByTimeAsync(3000);
-  await transfer;
-  expect(operations).toContain("soft-reboot");
-});
-
-it("allows host writes to take longer than the previous 15-second deadline", async () => {
-  const { device, operations } = setup({ syncMismatches: 100 });
-  await device.connect();
-  await device.selectDirectory();
-  vi.useFakeTimers();
-  const transfer = device.flash(vi.fn(), {});
-  await vi.advanceTimersByTimeAsync(15000);
-  expect(operations).not.toContain("soft-reboot");
-  await vi.advanceTimersByTimeAsync(35000);
-  await transfer;
   expect(operations).toContain("soft-reboot");
 });
 
@@ -854,8 +657,8 @@ it("leaves user program errors in the console without treating them as file-load
   await expect(device.flash(vi.fn(), {})).resolves.toBeUndefined();
 });
 
-it("skips byte-identical binary files but still verifies the board and restarts", async () => {
-  const { device, files, stored, operations, sources } = setup();
+it("skips byte-identical binary files and restarts without a board check", async () => {
+  const { device, files, stored, operations } = setup();
   const content = new Uint8Array([0, 128, 255, 10]);
   files.mockResolvedValue({ "code.py": content });
   stored.set("code.py", content.slice());
@@ -867,8 +670,7 @@ it("skips byte-identical binary files but still verifies the board and restarts"
       (entry) => entry.startsWith("code.py:") || entry.startsWith("close:")
     )
   ).toBe(false);
-  expect(sources[0]).toContain('["/code.py",4,');
-  expect(operations).toContain("verify-files");
+  expect(operations).not.toContain("verify-files");
   expect(operations).toContain("soft-reboot");
 });
 
@@ -913,7 +715,7 @@ it.each(["modified", "deleted"])(
   }
 );
 
-it("flushes changed and identical required files before MCU verification without rewriting identical bytes", async () => {
+it("flushes changed and identical required files before restart without rewriting identical bytes", async () => {
   const flushHostFiles = vi.fn<
     NonNullable<
       ConstructorParameters<typeof WebFileSystemConnection>[0]["flushHostFiles"]
@@ -934,7 +736,7 @@ it("flushes changed and identical required files before MCU verification without
     operations.indexOf("close:code.py")
   );
   expect(operations.indexOf("flush-host")).toBeLessThan(
-    operations.indexOf("verify-files")
+    operations.indexOf("soft-reboot")
   );
   flushHostFiles.mockClear();
   operations.length = 0;
@@ -946,77 +748,27 @@ it("flushes changed and identical required files before MCU verification without
   expect(flushHostFiles.mock.calls[0][1]).toHaveLength(2);
   expect(operations.some((entry) => entry.startsWith("close:"))).toBe(false);
   expect(operations.indexOf("flush-host")).toBeLessThan(
-    operations.indexOf("verify-files")
+    operations.indexOf("soft-reboot")
   );
 });
 
-it("flushes pending equal files on retry after an unavailable helper and failed MCU verification", async () => {
-  const syncResults: number[] = [];
-  let attempts = 0;
-  const flushHostFiles = vi.fn(async () => {
-    if (++attempts === 1)
-      throw new Error("Local helper temporarily unavailable");
-    syncResults.push(...Array<number>(10).fill(1));
-  });
-  const { device, operations } = setup({
-    flushHostFiles,
-    syncResults,
-    syncMismatches: 1000,
-  });
-  await device.connect();
-  await device.selectDirectory();
-  vi.useFakeTimers();
-  const first = expect(device.flash(vi.fn(), {})).rejects.toMatchObject({
-    code: "sync",
-  });
-  await vi.advanceTimersByTimeAsync(65000);
-  await first;
-  expect(operations).not.toContain("soft-reboot");
-  operations.length = 0;
-  const retry = device.flash(vi.fn(), {});
-  await vi.advanceTimersByTimeAsync(4000);
-  await retry;
-  expect(flushHostFiles).toHaveBeenCalledTimes(2);
-  expect(operations.some((entry) => entry.startsWith("close:"))).toBe(false);
-  expect(operations).toContain("verify-files");
-  expect(operations).toContain("soft-reboot");
-});
-
-it("still verifies the MCU when the optional host flush fails", async () => {
+it("restarts when the optional host flush fails", async () => {
   const flushHostFiles = vi.fn().mockRejectedValue(new Error("No helper"));
   const { device, operations } = setup({ flushHostFiles });
   await device.connect();
   await device.selectDirectory();
   await device.flash(vi.fn(), {});
   expect(flushHostFiles).toHaveBeenCalledOnce();
-  expect(operations).toContain("verify-files");
+  expect(operations).not.toContain("verify-files");
   expect(operations).toContain("soft-reboot");
 });
 
-it("does not reboot on a host flush acknowledgement without matching MCU contents", async () => {
-  const flushHostFiles = vi.fn(async () => {});
-  const { device, operations } = setup({
-    flushHostFiles,
-    syncMismatches: 1000,
-  });
-  await device.connect();
-  await device.selectDirectory();
-  vi.useFakeTimers();
-  const transfer = expect(device.flash(vi.fn(), {})).rejects.toMatchObject({
-    code: "sync",
-  });
-  await vi.advanceTimersByTimeAsync(60000);
-  await transfer;
-  expect(flushHostFiles).toHaveBeenCalledOnce();
-  expect(operations).not.toContain("soft-reboot");
-});
-
-it("writes automatic nested libraries before code.py and includes them in the MCU check", async () => {
+it("writes automatic nested libraries before code.py", async () => {
   const libraryFiles = vi.fn(async () => ({
     "lib/driver/__init__.py": new Uint8Array(),
     "lib/driver/core.mpy": new Uint8Array([67, 6]),
   }));
-  const { device, operations, sources, stored } = setup({ libraryFiles });
+  const { device, operations, stored } = setup({ libraryFiles });
   await device.connect();
   await device.selectDirectory();
   await device.flash(vi.fn(), {});
@@ -1024,7 +776,6 @@ it("writes automatic nested libraries before code.py and includes them in the MC
     operations.indexOf("close:code.py")
   );
   expect(stored.has("lib/driver/__init__.py")).toBe(true);
-  expect(sources[0]).toContain("/lib/driver/core.mpy");
   expect(operations).toContain("soft-reboot");
 });
 
@@ -1080,7 +831,7 @@ it("removes obsolete catalog libraries and font resources, preserving required, 
       ConstructorParameters<typeof WebFileSystemConnection>[0]["flushHostFiles"]
     >
   >(async () => {});
-  const { device, files, stored, operations, sources } = setup({
+  const { device, files, stored, operations } = setup({
     libraryFiles: async () => ({
       "lib/adafruit_bus_device/__init__.mpy": data,
       "lib/adafruit_bus_device/i2c_device.mpy": data,
@@ -1125,8 +876,6 @@ it("removes obsolete catalog libraries and font resources, preserving required, 
       "font5x8.bin",
     ])
   );
-  expect(sources[0]).toContain('for _path in ["/lib/adafruit_bme680.mpy"');
-  expect(sources[0]).toContain("_os.stat(_path)");
 });
 
 it("does not delete libraries when preparation fails", async () => {
@@ -1174,7 +923,7 @@ it.each(["before", "after"])(
     expect(operations.filter((entry) => entry === "soft-reboot")).toHaveLength(
       1
     );
-    expect(operations.indexOf("verify-files")).toBeLessThan(
+    expect(operations.indexOf("close:" + replacement)).toBeLessThan(
       operations.indexOf("soft-reboot")
     );
   }
@@ -1202,24 +951,6 @@ it("bounds stale deletion retries and retains the original file error without re
   expect(operations).not.toContain("soft-reboot");
 });
 
-it("still requires MCU confirmation after recovering a committed deletion with a stale handle", async () => {
-  const { device, stored, operations } = setup({
-    failRemoveAfterCommitCount: 1,
-    syncMismatches: 1000,
-  });
-  stored.set("lib/adafruit_bus_device/__init__.py", new Uint8Array([42]));
-  await device.connect();
-  await device.selectDirectory();
-  vi.useFakeTimers();
-  const transfer = expect(device.flash({} as never, {})).rejects.toMatchObject({
-    code: "sync",
-  });
-  await vi.advanceTimersByTimeAsync(65000);
-  await transfer;
-  expect(operations).toContain("verify-files");
-  expect(operations).not.toContain("soft-reboot");
-});
-
 it("does not restart or report success when removing an obsolete library fails", async () => {
   const { device, stored, operations } = setup({ failAt: "remove-file" });
   stored.set("lib/adafruit_ssd1306.mpy", new Uint8Array([1]));
@@ -1239,7 +970,7 @@ it("removes empty library directories deepest first, including the empty lib roo
       ConstructorParameters<typeof WebFileSystemConnection>[0]["flushHostFiles"]
     >
   >(async () => {});
-  const { device, stored, directoryNames, operations, sources } = setup({
+  const { device, stored, directoryNames, operations } = setup({
     flushHostFiles,
   });
   stored.set("lib/adafruit_bus_device/i2c_device.mpy", new Uint8Array([1]));
@@ -1262,11 +993,10 @@ it("removes empty library directories deepest first, including the empty lib roo
     "remove:lib",
   ]);
   expect(flushHostFiles.mock.calls[0][2]).toContain("lib");
-  expect(sources[0]).toContain('"/lib"');
 });
 
 it("keeps directories needed by project files and unknown libraries", async () => {
-  const { device, files, directoryNames, stored, sources } = setup();
+  const { device, files, directoryNames, stored } = setup();
   files.mockResolvedValue({
     "code.py": new Uint8Array([1]),
     "lib/adafruit_bus_device/custom.py": new Uint8Array([2]),
@@ -1285,12 +1015,10 @@ it("keeps directories needed by project files and unknown libraries", async () =
     "lib/adafruit_bus_device",
     "lib/custom",
   ]);
-  expect(sources[0]).toContain('"/lib/adafruit_bus_device/"');
-  expect(sources[0]).toContain("_paths.append(_dir + '/')");
 });
 
 it("uses the prepared runtime catalog for cleanup of modules absent from the built-in catalog", async () => {
-  const { device, stored, directoryNames, sources } = setup({
+  const { device, stored, directoryNames } = setup({
     libraryFiles: async () => ({
       files: { "lib/runtime_sensor/main.py": new Uint8Array([1]) },
       modules: ["runtime_sensor", "runtime_unused"],
@@ -1311,5 +1039,4 @@ it("uses the prepared runtime catalog for cleanup of modules absent from the bui
   expect(directoryNames.has("lib/runtime_unused")).toBe(false);
   expect(stored.has("lib/runtime_sensor/main.py")).toBe(true);
   expect(stored.has("lib/unknown.py")).toBe(true);
-  expect(sources[0]).toContain('"/lib/runtime_sensor/main.py"');
 });

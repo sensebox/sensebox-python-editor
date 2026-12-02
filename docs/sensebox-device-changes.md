@@ -1,5 +1,19 @@
 # senseBox connection and code transfer
 
+## 2026-12-01 — Remove board-side transfer verification
+
+- At the user's request, transfers no longer run Raw REPL file size/checksum,
+  library inventory or removed-path checks, or wait for their 60-second deadline.
+- Files are still compared against fresh host bytes, changed files are written
+  and closed, and the optional host flush still runs for all required files.
+  The editor then requests a soft restart from the normal REPL entered before
+  writing. Immediate file-load error detection after restart remains active.
+- Library downloads remain validated before board writes. Transfer completion
+  no longer confirms that the MCU can read the saved files. This change removes
+  the failing check; it does not establish a fix for delayed USB writeback.
+- Removed tests for the deleted verification protocol, including the standalone
+  Python script test; retained transfer, cleanup and restart coverage.
+
 ## 2026-11-04 — CircuitPython code help and transfer phases
 
 - The language server now uses bundled CircuitPython 10.3.0 core type data, the
