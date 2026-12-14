@@ -1,5 +1,19 @@
 # senseBox connection and code transfer
 
+## 2026-12-01 — Remove board-side transfer verification
+
+- At the user's request, transfers no longer run Raw REPL file size/checksum,
+  library inventory or removed-path checks, or wait for their 60-second deadline.
+- Files are still compared against fresh host bytes, changed files are written
+  and closed, and the optional host flush still runs for all required files.
+  The editor then requests a soft restart from the normal REPL entered before
+  writing. Immediate file-load error detection after restart remains active.
+- Library downloads remain validated before board writes. Transfer completion
+  no longer confirms that the MCU can read the saved files. This change removes
+  the failing check; it does not establish a fix for delayed USB writeback.
+- Removed tests for the deleted verification protocol, including the standalone
+  Python script test; retained transfer, cleanup and restart coverage.
+
 ## 2026-11-04 — CircuitPython code help and transfer phases
 
 - The language server now uses bundled CircuitPython 10.3.0 core type data, the
@@ -1313,3 +1327,96 @@ bundle tests** and both targeted Chrome tests passed, including the simulated
 without a concurrent build after the first high-load run hit parser/save test
 time limits. A production build passed; type checks and lint checks were also
 run. Real 9.x/10.x/11.x artifacts were published and reverified only under `/tmp`.
+
+## 2026-11-27 — Retry transient library inventory reads during transfers
+
+Switching between a sensor and a display can both install libraries and remove
+previously required files/directories. Host writes can still be reaching the
+board while the Raw REPL verification walks `lib/`. If a listed entry disappears
+before `stat()`, or the directory temporarily reports an I/O error, the previous
+script leaked `OSError` into stderr and immediately failed the transfer instead
+of using its remaining visibility deadline. This failure was reproduced by
+executing the previous generated script with simulated directory changes.
+
+- Treat inventory `OSError` as a nonmatching snapshot and retry in the same
+  transfer. Missing/wrong files, unexpected library entries and undeleted paths
+  still prevent success. Unexpected Python/protocol errors remain fatal.
+- Remove the separate five-second execution timeout for each complete checksum
+  scan. Sending the script and reading/checksumming the files share the remaining
+  portion of the existing 60-second visibility deadline. The one-second stable
+  match interval and confirmed normal REPL before restart are unchanged.
+- Retain fresh byte comparisons, skip identical writes, prepare all library
+  assets before board mutation, and keep host flush optional. The local switch
+  `VITE_CIRCUITPYTHON_HOST_FLUSH=false npm run dev` exercises verification without
+  the development helper.
+
+Regression checks:
+
+- `python3 tools/test_circuitpython_device_verification.py` executes the actual
+  generated Python script with simulated board files. It checks checksum and
+  inventory mismatches, pending deletions, missing files, disappearing entries
+  and transient directory/stat errors followed by recovery. This uses CPython,
+  not CircuitPython, and does not measure USB writeback or MCU performance.
+- The device Vitest regression simulates six-second scans with an initial
+  mismatch and successful recovery in one transfer without a host helper.
+  Existing tests retain timeout, framing, checksum gating and restart coverage.
+- No physical board transfer was performed. These fixes address reproduced code
+  weaknesses; resolving the reported physical-device case still needs a test
+  switching between sensor and display with the local helper disabled.
+
+## 2026-11-30 — Reopen directory handles when removing obsolete libraries
+
+A browser test against `http://localhost:3000/sensoren` failed twice within
+52/64 ms, before MCU verification. Expanded diagnostics identified
+`InvalidStateError` during `remove-file` for
+`lib/adafruit_bus_device/__init__.py`: Chromium reported that the interface's
+cached state had changed on disk. This is distinct from the earlier board-side
+`sync` failure.
+
+- The cleanup inventory now retains paths rather than directory handles. Each
+  deletion opens its parent path freshly from the selected CIRCUITPY root,
+  without creating directories or recursively deleting contents.
+- On `InvalidStateError`, retry at most three times with fresh lookups and
+  100/200 ms pauses. If a fresh lookup reports `NotFoundError`, the desired
+  deletion has already happened; continue to the mandatory MCU absence and
+  complete-inventory checks. No other error is silently ignored or retried.
+- Persistent state errors, permission failures and nonempty-directory errors
+  retain the file/operation/cause diagnostics and prevent restart. Required,
+  project-owned and unknown files retain their existing cleanup protection.
+- Device regression tests reproduce stale deletion errors before and after the
+  deletion commits, require fresh parent lookups on retries, bound persistent
+  failures, and retain the MCU gate after recovery. Existing empty-directory
+  cleanup tests cover deepest-first ordering and removal of the empty lib root.
+
+These changes were checked with simulated browser filesystem/serial responses.
+No physical transfer was performed from this Codex session; the earlier Chrome
+connection remained unavailable. A live retry is needed to verify the reported
+browser/drive combination.
+
+Follow-up after the user reported another `write` failure after 347 ms:
+
+- Read-only inspection found `/run/media/joscha/CIRCUITPY` mounted `ro` from
+  `/dev/sda1`. This was also confirmed in a running Chrome process's
+  `/proc/<pid>/mountinfo`, rather than relying solely on the isolated runtime's
+  mount view. `lsblk` and `/sys/class/block/sda/ro` reported block write protection.
+- The host kernel log identifies the device as senseBox MCU-S2 and reports
+  `[sda] Write Protect is on` at USB enumeration on 2026-11-30 at 09:00:55 local
+  time. The readable `boot_out.txt` identifies CircuitPython 10.3.0. No root
+  `boot.py` was present. These observations establish current write protection,
+  not its firmware cause and not filesystem corruption.
+- Fresh handles and bounded retries cannot make a write-protected volume
+  writable. The prior interpretation of the browser's generic cached-state
+  exception as exclusively a transient stale handle was too narrow. The new
+  failure's expanded browser cause was still pending at inspection time.
+- No files were written to the board, serial commands sent, storage ownership
+  changed, filesystem repaired, or read-write remount attempted during this
+  inspection. A physical reconnect and fresh read-only status check are the next
+  diagnostic steps before repeating transfers.
+
+After the user physically reconnected the board, a fresh host check confirmed
+`rw` on `/dev/sda1` and block read-only flag `0`. The kernel reported
+`Write Protect is off` at the new enumeration (2026-11-30, 13:12:21 local time).
+It also warned about the previous unclean unmount; this warning alone does not
+establish corruption. No repair or board write was performed. Browser automation
+in this Codex session still reported `The browser access host is unavailable`,
+so a successful physical transfer remains unverified here.

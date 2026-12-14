@@ -46,7 +46,6 @@ export const circuitPythonTransferPhases = [
   "board",
   "files",
   "flush",
-  "verify",
   "start",
 ] as const;
 export type CircuitPythonTransferPhase =
@@ -128,7 +127,6 @@ export class WebFileSystemConnection
   private reading: Promise<void> | undefined;
   private connecting = false;
   private flashing = false;
-  private checkingFiles = false;
   private serialResponses = new Set<(event: { data: string }) => void>();
   private writes: Promise<void> = Promise.resolve();
 
@@ -198,7 +196,7 @@ export class WebFileSystemConnection
             if (done) return;
             const event = { data: decoder.decode(value, { stream: true }) };
             for (const listener of this.serialResponses) listener(event);
-            if (!this.checkingFiles) this.dispatchEvent("serialdata", event);
+            this.dispatchEvent("serialdata", event);
           }
         } finally {
           reader.releaseLock();
@@ -358,7 +356,7 @@ export class WebFileSystemConnection
             { fileName: name, operation: "open-file" }
           );
       }
-      const { obsolete, libraryPaths } = await this.obsoleteLibraryFiles(
+      const obsolete = await this.obsoleteLibraryFiles(
         this.directoryHandle,
         new Set(entries.map(([name]) => name)),
         managedModules
@@ -369,14 +367,9 @@ export class WebFileSystemConnection
       );
       options.transferProgress?.({ phase: "board" });
       await this.enterRepl();
-      for (const [parent, name, path] of obsolete) {
-        try {
-          await parent.removeEntry(name);
-        } catch (cause) {
-          throw fileError(cause, path, "remove-file");
-        }
-      }
-      const removed = obsolete.map(([, , path]) => path);
+      for (const path of obsolete)
+        await this.removeObsoletePath(this.directoryHandle, path);
+      const removed = obsolete;
       let completed = 0;
       options.transferProgress?.({
         phase: "files",
@@ -414,14 +407,6 @@ export class WebFileSystemConnection
           );
         }
       }
-      // Keep internal read/checksum commands out of the user's terminal.
-      options.transferProgress?.({ phase: "verify" });
-      this.checkingFiles = true;
-      try {
-        await this.waitForDeviceFiles(entries, removed, libraryPaths);
-      } finally {
-        this.checkingFiles = false;
-      }
       options.transferProgress?.({ phase: "start" });
       await this.restartAfterTransfer();
       options.progress?.(ProgressStage.PartialFlashing, undefined);
@@ -445,14 +430,8 @@ export class WebFileSystemConnection
     directory: FileSystemDirectoryHandle,
     required: Set<string>,
     managedModules: Set<string>
-  ): Promise<{
-    obsolete: [FileSystemDirectoryHandle, string, string][];
-    libraryPaths: string[];
-  }> {
-    const obsolete: [FileSystemDirectoryHandle, string, string][] = [];
-    const libraryPaths = new Set(
-      [...required].filter((path) => path.startsWith("lib/"))
-    );
+  ): Promise<string[]> {
+    const obsolete: string[] = [];
     const visit = async (
       parent: FileSystemDirectoryHandle,
       prefix: string,
@@ -467,11 +446,10 @@ export class WebFileSystemConnection
             managedModules.has(name.replace(/\.(mpy|py)$/, "")));
         if (handle.kind === "directory") {
           if (await visit(handle, path + "/", isManaged)) keep = true;
-          else obsolete.push([parent, name, path]);
+          else obsolete.push(path);
         } else if (isManaged && !required.has(path)) {
-          obsolete.push([parent, name, path]);
+          obsolete.push(path);
         } else {
-          libraryPaths.add(path);
           keep = true;
         }
       }
@@ -484,169 +462,16 @@ export class WebFileSystemConnection
       if (!(cause instanceof DOMException) || cause.name !== "NotFoundError")
         throw cause;
     }
-    if (lib && !(await visit(lib, "lib/")))
-      obsolete.push([directory, "lib", "lib"]);
+    if (lib && !(await visit(lib, "lib/"))) obsolete.push("lib");
     for await (const [name, handle] of directory.entries()) {
       if (
         handle.kind === "file" &&
         ["font5x8.bin", "font5x8.bin.license"].includes(name) &&
         !required.has(name)
       )
-        obsolete.push([directory, name, name]);
+        obsolete.push(name);
     }
-    // Include directories in the MCU inventory so stale empty folders also
-    // block a restart, including after a transfer is retried.
-    for (const path of [...libraryPaths]) {
-      const parts = path.split("/");
-      for (let depth = 1; depth < parts.length; depth++)
-        libraryPaths.add(parts.slice(0, depth).join("/") + "/");
-    }
-    return { obsolete, libraryPaths: [...libraryPaths].sort() };
-  }
-
-  /** Host close() can finish before USB filesystem caches reach the board. */
-  private async waitForDeviceFiles(
-    entries: [string, Uint8Array][],
-    removed: string[],
-    libraryPaths: string[]
-  ): Promise<void> {
-    const expected = entries.map(([name, data]) => {
-      let a = 1;
-      let b = 0;
-      for (const byte of data) {
-        a = (a + byte) % 65521;
-        b = (b + a) % 65521;
-      }
-      return [name.startsWith("/") ? name : `/${name}`, data.length, a, b];
-    });
-    // Only read files on CircuitPython. Never remount storage or disable USB
-    // write protection to work around host permissions or a read-only drive.
-    const source = [
-      "_ok = True",
-      `for _path, _size, _ea, _eb in ${JSON.stringify(expected)}:`,
-      " try:",
-      "  _n, _a, _b = 0, 1, 0",
-      "  with open(_path, 'rb') as _f:",
-      "   while True:",
-      "    _chunk = _f.read(256)",
-      "    if not _chunk: break",
-      "    _n += len(_chunk)",
-      "    for _byte in _chunk:",
-      "     _a = (_a + _byte) % 65521",
-      "     _b = (_b + _a) % 65521",
-      "  _ok = _ok and (_n, _a, _b) == (_size, _ea, _eb)",
-      " except OSError:",
-      "  _ok = False",
-      "import os as _os",
-      "def _library_paths(_dir):",
-      " _paths = []",
-      " try:",
-      "  _names = _os.listdir(_dir)",
-      " except OSError as _error:",
-      "  if _error.args[0] == 2: return _paths",
-      "  raise",
-      " _paths.append(_dir + '/')",
-      " for _name in _names:",
-      "  _path = _dir + '/' + _name",
-      "  if _os.stat(_path)[0] & 0x4000:",
-      "   _paths.extend(_library_paths(_path))",
-      "  else: _paths.append(_path)",
-      " return _paths",
-      `_ok = _ok and sorted(_library_paths('/lib')) == ${JSON.stringify(
-        libraryPaths.map((path) => "/" + path)
-      )}`,
-
-      `for _path in ${JSON.stringify(
-        [
-          ...new Set([
-            ...removed,
-            ...["font5x8.bin", "font5x8.bin.license"].filter(
-              (name) => !entries.some(([path]) => path === name)
-            ),
-          ]),
-        ].map((name) => "/" + name)
-      )}:`,
-      " try:",
-      "  _os.stat(_path)",
-      "  _ok = False",
-      " except OSError as _error:",
-      "  if _error.args[0] != 2: _ok = False",
-      "print(int(_ok))",
-    ].join("\n");
-    let failure: Error | undefined;
-    let verified = false;
-    try {
-      await this.serialExchange(
-        () => this.writeSerial("\x01"),
-        (output) =>
-          /raw REPL; CTRL-B to exit\r?\n>/.test(output) ? true : undefined,
-        3000
-      );
-      const deadline = Date.now() + 60000;
-      let matchingSince: number | undefined;
-      while (Date.now() < deadline) {
-        const matches = await this.serialExchange(
-          async () => {
-            const bytes = new TextEncoder().encode(source + "\n");
-            // Bound CDC bursts so the interpreter's input buffer cannot overflow.
-            for (let offset = 0; offset < bytes.length; offset += 128) {
-              await this.writeSerial(bytes.slice(offset, offset + 128));
-              if (offset + 128 < bytes.length) {
-                await new Promise((resolve) => setTimeout(resolve, 10));
-              }
-            }
-            // In raw REPL, Ctrl-D executes this check. It is NOT a soft reboot.
-            await this.writeSerial("\x04");
-          },
-          (output) => {
-            // Consume acknowledgement, stdout, stderr and the final raw prompt.
-            // Marker-looking text or a partial response is not an acknowledgement.
-            // Raw REPL separates stdout and stderr with EOT (Ctrl-D) bytes.
-            // eslint-disable-next-line no-control-regex
-            const frame = output.match(/^OK([\s\S]*?)\x04([\s\S]*?)\x04>/);
-            if (!frame) return undefined;
-            if (frame[2] || !/^[01]$/.test(frame[1].trim())) {
-              throw new CircuitPythonError(
-                "sync",
-                new Error(frame[2] || "Invalid raw REPL response")
-              );
-            }
-            return frame[1].trim() === "1";
-          },
-          Math.min(5000, Math.max(1, deadline - Date.now()))
-        );
-        if (matches) {
-          matchingSince ??= Date.now();
-          // A single matching read can occur while host metadata writes are
-          // still arriving. Require repeated matches over a quiet interval.
-          if (Date.now() - matchingSince >= 1000) {
-            verified = true;
-            break;
-          }
-        } else {
-          matchingSince = undefined;
-        }
-        await new Promise((resolve) =>
-          setTimeout(resolve, Math.min(250, Math.max(0, deadline - Date.now())))
-        );
-      }
-      if (!verified) throw new CircuitPythonError("sync");
-    } catch (e) {
-      failure = e instanceof Error ? e : new Error(String(e));
-    }
-    try {
-      // Always restore friendly REPL and consume its prompt. Only then can the
-      // transfer's final Ctrl-D reload code.py rather than execute raw input.
-      await this.serialExchange(
-        () => this.writeSerial("\x03\x02"),
-        (output) => (output.includes(">>> ") ? true : undefined),
-        3000
-      );
-    } catch (e) {
-      // Recovery must not replace the error which prevented verification.
-      failure ??= e instanceof Error ? e : new Error(String(e));
-    }
-    if (failure) throw failure;
+    return obsolete;
   }
 
   private async restartAfterTransfer(): Promise<void> {
@@ -685,33 +510,35 @@ export class WebFileSystemConnection
     }
   }
 
-  private async serialExchange<T>(
-    send: () => Promise<void>,
-    parse: (output: string) => T | undefined,
-    timeout: number
-  ): Promise<T> {
-    let output = "";
-    let listener: (event: { data: string }) => void;
-    let timer: ReturnType<typeof setTimeout>;
-    const result = new Promise<T>((resolve, reject) => {
-      listener = ({ data }) => {
-        output = (output + data).slice(-16384);
-        try {
-          const parsed = parse(output);
-          if (parsed !== undefined) resolve(parsed);
-        } catch (e) {
-          reject(e instanceof Error ? e : new Error(String(e)));
-        }
-      };
-      this.serialResponses.add(listener);
-      timer = setTimeout(() => reject(new CircuitPythonError("sync")), timeout);
-    });
-    try {
-      const [response] = await Promise.all([result, send()]);
-      return response;
-    } finally {
-      clearTimeout(timer!);
-      this.serialResponses.delete(listener!);
+  private async removeObsoletePath(
+    directory: FileSystemDirectoryHandle,
+    path: string
+  ): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        // Earlier deletions can invalidate Chromium's cached directory state.
+        // Reopen from the selected root, never reuse inventory/previous handles.
+        const parts = path.split("/");
+        let parent = directory;
+        for (const part of parts.slice(0, -1))
+          parent = await parent.getDirectoryHandle(part);
+        await parent.removeEntry(parts[parts.length - 1]);
+        return;
+      } catch (cause) {
+        // A deletion may already have committed before the browser reported a
+        // stale handle. A fresh lookup confirms its absence.
+        if (cause instanceof DOMException && cause.name === "NotFoundError")
+          return;
+        if (
+          attempt === 2 ||
+          !(cause instanceof DOMException) ||
+          cause.name !== "InvalidStateError"
+        )
+          throw fileError(cause, path, "remove-file");
+        await new Promise((resolve) =>
+          setTimeout(resolve, 100 * (attempt + 1))
+        );
+      }
     }
   }
 

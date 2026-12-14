@@ -324,9 +324,7 @@ test("connects without writing and transfers the latest code only from the lower
   );
 });
 
-test("shows MCU verification as an unfinished phase and starts only after acknowledgement", async ({
-  page,
-}, testInfo) => {
+test("transfers without waiting for MCU verification", async ({ page }) => {
   await page
     .getByRole("button", { name: "senseBox verbinden", exact: true })
     .click();
@@ -339,28 +337,15 @@ test("shows MCU verification as an unfinished phase and starts only after acknow
   await page
     .getByRole("button", { name: "Code übertragen", exact: true })
     .click();
-  const dialog = page.getByRole("dialog", { name: "Code wird übertragen" });
-  await expect(dialog.locator('[aria-current="step"]')).toContainText(
-    "Dateien auf der senseBox prüfen"
-  );
-  await expect(dialog).toContainText("Das kann bis zu 60 Sekunden dauern");
-  await expect(dialog.getByRole("progressbar")).toHaveCount(0);
+  await expect
+    .poll(() => page.evaluate(() => window.senseboxTest.restarts))
+    .toBe(1);
   await expect(
-    dialog.getByRole("status", { name: "Dateien auf der senseBox prüfen" })
-  ).toBeVisible();
-  expect(await page.evaluate(() => window.senseboxTest.restarts)).toBe(0);
-  await dialog.screenshot({
-    path: testInfo.outputPath("transfer-verification.png"),
-  });
-  await page.evaluate(() => {
-    window.senseboxTest.pauseVerification = false;
-    window.senseboxTest.releaseVerification?.();
-  });
-  await expect(dialog.locator('[aria-current="step"]')).toContainText(
-    "Programm starten"
+    page.getByRole("dialog", { name: "Code wird übertragen" })
+  ).toBeHidden();
+  await expect(page.getByTestId("serial-output")).toContainText(
+    "PROGRAM STARTED"
   );
-  await expect(dialog).toBeHidden();
-  expect(await page.evaluate(() => window.senseboxTest.restarts)).toBe(1);
 });
 
 test("accepts a Windows drive-root display name and enables the separate transfer button", async ({
@@ -504,7 +489,7 @@ test("reports the immediate post-reboot read error after saving instead of trans
   );
 });
 
-test("falls back to MCU verification when the optional local flush is unavailable", async ({
+test("restarts when the optional local flush is unavailable", async ({
   page,
 }) => {
   test.skip(
