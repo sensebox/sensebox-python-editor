@@ -296,7 +296,10 @@ const CodeMirror = ({
 };
 
 function themeExtensionsForOptions(options: { fontSize: number }): Extension {
-  return themeExtensions(options.fontSize + "pt");
+  return themeExtensions(
+    options.fontSize + "pt",
+    '"Source Code Pro", monospace'
+  );
 }
 
 const logPastedLineCount = (logging: Logging, update: ViewUpdate) => {
