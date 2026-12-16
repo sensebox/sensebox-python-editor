@@ -5,8 +5,10 @@
  */
 import { EditorView } from "@codemirror/view";
 
-export const themeExtensions = (fontSize: string) => {
-  const fontFamily = "var(--fonts-code)";
+export const themeExtensions = (
+  fontSize: string,
+  fontFamily = "var(--fonts-code)"
+) => {
   return EditorView.theme({
     ".cm-content": {
       fontSize,
