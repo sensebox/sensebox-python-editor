@@ -35,7 +35,7 @@ const CodeMirrorView = ({ value, css: cssProp }: CodeMirrorViewProps) => {
       extensions: [
         EditorView.editable.of(false),
         editorConfig,
-        themeExtensions(fontSize),
+        themeExtensions(fontSize, '"Source Code Pro", monospace'),
         EditorView.theme({
           ".cm-scroller": {
             // Reduced from 1.4 to a value that gets integral line height on Safari with the 16px
